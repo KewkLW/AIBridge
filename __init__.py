@@ -1,10 +1,10 @@
-"""ComfyUI-Agent-Canvas-Bridge: drive the live ComfyUI browser canvas over local HTTP."""
+"""AIBridge (ComfyUI-Agent-Canvas-Bridge): drive the live ComfyUI browser canvas over local HTTP."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
-import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -16,17 +16,28 @@ WEB_DIRECTORY = "./web"
 NODE_CLASS_MAPPINGS: dict[str, Any] = {}
 NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {}
 
-_BRIDGE_VERSION = "1.0.0"
+_BRIDGE_VERSION = "1.1.0"
 _PENDING: dict[str, asyncio.Future] = {}
 _WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / "user" / "default" / "workflows"
 
 
-async def _dispatch_to_canvas(cmd: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+async def _dispatch_to_canvas(
+    cmd: str,
+    payload: dict[str, Any],
+    timeout: float = 15.0,
+    client_id: str | None = None,
+) -> dict[str, Any]:
     sockets = getattr(PromptServer.instance, "sockets", {})
     if not sockets:
         return {
             "ok": False,
             "error": "No ComfyUI browser tab is connected to /ws. Open or refresh http://127.0.0.1:8188 first.",
+        }
+
+    if client_id and client_id not in sockets:
+        return {
+            "ok": False,
+            "error": f"Unknown client_id '{client_id}'. Connected clients: {list(sockets.keys())}",
         }
 
     req_id = uuid.uuid4().hex
@@ -35,11 +46,10 @@ async def _dispatch_to_canvas(cmd: str, payload: dict[str, Any], timeout: float 
     _PENDING[req_id] = fut
 
     msg = {"request_id": req_id, "cmd": cmd, **payload}
-    PromptServer.instance.send_sync("agent.canvas.cmd", msg)
+    PromptServer.instance.send_sync("agent.canvas.cmd", msg, sid=client_id)
 
     try:
-        result = await asyncio.wait_for(fut, timeout=timeout)
-        return result
+        return await asyncio.wait_for(fut, timeout=timeout)
     except asyncio.TimeoutError:
         return {
             "ok": False,
@@ -73,6 +83,7 @@ async def agent_status(_request: web.Request) -> web.Response:
         "ok": True,
         "bridge_version": _BRIDGE_VERSION,
         "connected_clients": len(sockets),
+        "client_ids": list(sockets.keys()),
         "workflows_dir": str(_WORKFLOWS_DIR),
     })
 
@@ -93,6 +104,7 @@ async def agent_load_workflow(request: web.Request) -> web.Response:
     fit_view = bool(body.get("fit_view", True))
     auto_run = bool(body.get("run", False))
     timeout = float(body.get("timeout", 15.0))
+    client_id = body.get("client_id")
 
     if "workflow" in body:
         workflow = body["workflow"]
@@ -116,8 +128,36 @@ async def agent_load_workflow(request: web.Request) -> web.Response:
         "load_workflow",
         {"workflow": workflow, "name": name, "fit_view": fit_view, "run": auto_run},
         timeout=timeout,
+        client_id=client_id,
     )
     return web.json_response(res, status=200 if res.get("ok") else 504)
+
+
+@PromptServer.instance.routes.post("/agent/save_workflow")
+async def agent_save_workflow(request: web.Request) -> web.Response:
+    body = await request.json()
+    filename = str(body.get("filename", "")).strip()
+    if not filename:
+        return web.json_response({"ok": False, "error": "Provide 'filename' in JSON body."}, status=400)
+    if not filename.endswith(".json"):
+        filename += ".json"
+    safe_name = Path(filename).name
+    out_path = _WORKFLOWS_DIR / safe_name
+
+    timeout = float(body.get("timeout", 15.0))
+    client_id = body.get("client_id")
+    res = await _dispatch_to_canvas("get_canvas", {"full": True}, timeout=timeout, client_id=client_id)
+    if not res.get("ok") or "full_graph" not in res:
+        return web.json_response(res, status=504)
+
+    _WORKFLOWS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(res["full_graph"], indent=2), encoding="utf-8")
+    return web.json_response({
+        "ok": True,
+        "filename": safe_name,
+        "path": str(out_path),
+        "node_count": res.get("node_count", 0),
+    })
 
 
 @PromptServer.instance.routes.post("/agent/run")
@@ -128,7 +168,8 @@ async def agent_run(request: web.Request) -> web.Response:
         body = {}
     batch_count = int(body.get("batch_count", 1))
     timeout = float(body.get("timeout", 15.0))
-    res = await _dispatch_to_canvas("run", {"batch_count": batch_count}, timeout=timeout)
+    client_id = body.get("client_id")
+    res = await _dispatch_to_canvas("run", {"batch_count": batch_count}, timeout=timeout, client_id=client_id)
     return web.json_response(res, status=200 if res.get("ok") else 504)
 
 
@@ -137,7 +178,8 @@ async def agent_patch(request: web.Request) -> web.Response:
     body = await request.json()
     ops = body.get("ops", [])
     timeout = float(body.get("timeout", 15.0))
-    res = await _dispatch_to_canvas("patch", {"ops": ops}, timeout=timeout)
+    client_id = body.get("client_id")
+    res = await _dispatch_to_canvas("patch", {"ops": ops}, timeout=timeout, client_id=client_id)
     return web.json_response(res, status=200 if res.get("ok") else 504)
 
 
@@ -145,8 +187,43 @@ async def agent_patch(request: web.Request) -> web.Response:
 async def agent_get_canvas(request: web.Request) -> web.Response:
     full = request.query.get("full", "0") in ("1", "true", "yes")
     timeout = float(request.query.get("timeout", 10.0))
-    res = await _dispatch_to_canvas("get_canvas", {"full": full}, timeout=timeout)
+    client_id = request.query.get("client_id")
+    res = await _dispatch_to_canvas("get_canvas", {"full": full}, timeout=timeout, client_id=client_id)
     return web.json_response(res, status=200 if res.get("ok") else 504)
 
 
-print(f"[ComfyUI-Agent-Canvas-Bridge] v{_BRIDGE_VERSION} routes registered (/agent/status, /agent/load_workflow, /agent/run, /agent/patch, /agent/canvas)")
+@PromptServer.instance.routes.get("/agent/errors")
+async def agent_get_errors(request: web.Request) -> web.Response:
+    timeout = float(request.query.get("timeout", 10.0))
+    client_id = request.query.get("client_id")
+    res = await _dispatch_to_canvas("get_errors", {}, timeout=timeout, client_id=client_id)
+    return web.json_response(res, status=200 if res.get("ok") else 504)
+
+
+@PromptServer.instance.routes.get("/agent/screenshot")
+async def agent_screenshot(request: web.Request) -> web.Response:
+    fmt = request.query.get("format", "png").lower()
+    timeout = float(request.query.get("timeout", 15.0))
+    client_id = request.query.get("client_id")
+    res = await _dispatch_to_canvas("screenshot", {}, timeout=timeout, client_id=client_id)
+    if not res.get("ok"):
+        return web.json_response(res, status=504)
+    data_url = res.get("data_url", "")
+    if fmt == "json":
+        return web.json_response({
+            "ok": True,
+            "width": res.get("width"),
+            "height": res.get("height"),
+            "data_url": data_url,
+        })
+    if "," in data_url:
+        raw = base64.b64decode(data_url.split(",", 1)[1])
+        return web.Response(body=raw, content_type="image/png")
+    return web.json_response({"ok": False, "error": "Empty canvas screenshot"}, status=500)
+
+
+print(
+    f"[AIBridge] v{_BRIDGE_VERSION} routes registered "
+    "(/agent/status, /agent/canvas, /agent/errors, /agent/screenshot, "
+    "/agent/load_workflow, /agent/save_workflow, /agent/patch, /agent/run)"
+)
